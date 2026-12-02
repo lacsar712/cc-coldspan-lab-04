@@ -75,6 +75,39 @@ async def api_box_cross(request: Request, box_code: str) -> dict[str, Any]:
     }
 
 
+@get("/api/box/{box_code:str}/seal-gate")
+async def api_box_seal_gate(request: Request, box_code: str) -> dict[str, Any]:
+    """在押封键：冷链快照的即时读口，页面与打封前置共用。"""
+    _user(request)
+    gate = linkage.seal_gate(box_code)
+    return {
+        "gate": gate,
+        "rejections": seal_svc.list_rejections(box_code),
+        "hold_lamp": [
+            {"box_code": x["box_code"], "lamp": x["release_lamp"]}
+            for x in hold_svc.list_items()
+            if x["box_code"] == box_code
+        ],
+    }
+
+
+@get("/api/seals/rejections")
+async def api_seal_rejections(request: Request) -> dict[str, Any]:
+    """封台读拒因：旁路账册的只读集合，与正式封册分开。"""
+    _user(request)
+    box = str(request.query_params.get("box_code") or "").strip() or None
+    return {"items": seal_svc.list_rejections(box), "box_code": box}
+
+
+@get("/api/seals/rejections/{item_id:int}")
+async def api_seal_rejection_detail(request: Request, item_id: int) -> dict[str, Any]:
+    _user(request)
+    item = seal_svc.get_rejection(item_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="拒因记录不存在")
+    return {"item": item}
+
+
 @get("/api/linkage/overview")
 async def api_linkage_overview(request: Request) -> dict[str, Any]:
     _user(request)
@@ -119,7 +152,16 @@ def _bind_crud(svc: Any, prefix: str, tag: str) -> list[Callable[..., Any]]:
     @get(prefix, name=f"list_{tag}")
     async def list_items(request: Request) -> dict[str, Any]:
         _user(request)
-        return {"items": svc.list_items(), "page": svc.describe_for_page()}
+        collection = str(request.query_params.get("collection") or "formal")
+        if tag == "seals":
+            items = svc.list_items(collection=collection)
+        else:
+            items = svc.list_items()
+        page = svc.describe_for_page()
+        if tag == "seals":
+            page["collection"] = collection
+            page["rejections"] = svc.list_bypass(20)
+        return {"items": items, "page": page, "collection": collection}
 
     @get(prefix + "/summary", name=f"summary_{tag}")
     async def summary(request: Request) -> dict[str, Any]:
@@ -137,7 +179,11 @@ def _bind_crud(svc: Any, prefix: str, tag: str) -> list[Callable[..., Any]]:
     @get(prefix + "/{item_id:int}", name=f"get_{tag}")
     async def get_one(request: Request, item_id: int) -> dict[str, Any]:
         _user(request)
-        item = svc.get_item(item_id)
+        collection = str(request.query_params.get("collection") or "formal")
+        if tag == "seals":
+            item = svc.get_item(item_id, collection=collection)
+        else:
+            item = svc.get_item(item_id)
         if not item:
             raise HTTPException(status_code=404, detail="记录不存在")
         return {"item": item}
@@ -174,6 +220,9 @@ API_HANDLERS: list[Any] = [
     api_login,
     api_logout,
     api_box_cross,
+    api_box_seal_gate,
+    api_seal_rejections,
+    api_seal_rejection_detail,
     api_linkage_overview,
     api_policy,
     api_health,

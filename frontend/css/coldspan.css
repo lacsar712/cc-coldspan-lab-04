@@ -68,6 +68,9 @@ body.drawer-right { flex-direction: row; }
   box-shadow: 0 8px 24px rgba(22,51,58,0.05);
 }
 .panel-head { display: flex; justify-content: space-between; align-items: center; gap: 0.75rem; }
+.blade-switch { display: inline-flex; gap: 0.35rem; }
+.blade-btn { background: #e6f4f7; color: #2f5b64; border: 1px solid #bcdbe2; }
+.blade-btn.active { background: #2f6b78; color: #fff; border-color: #2f6b78; }
 .panel h2 { margin: 0 0 0.65rem; font-size: 1.05rem; }
 .table-host { overflow: auto; }
 table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }

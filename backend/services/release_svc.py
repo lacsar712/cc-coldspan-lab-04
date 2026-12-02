@@ -77,6 +77,52 @@ def search_keyword(kw: str) -> list[dict[str, Any]]:
     return [r for r in rows if kw in "|".join(str(v) for v in r.values())]
 
 
+def seal_no_claim(seal_no: str) -> dict[str, Any] | None:
+    with connect() as conn:
+        r = conn.execute("SELECT * FROM seal_no_claim WHERE seal_no=?", (seal_no,)).fetchone()
+    return dict(r) if r else None
+
+
+def list_claims() -> list[dict[str, Any]]:
+    with connect() as conn:
+        rows = conn.execute("SELECT * FROM seal_no_claim ORDER BY id DESC").fetchall()
+    return [dict(x) for x in rows]
+
+
+def claim_seal_no(conn: Any, seal_no: str, box_code: str, actor: str) -> dict[str, Any]:
+    """在调用方事务内占用封号；同号已被占则有序拒回，不许落到两枚正式封。"""
+    if not seal_no:
+        raise ValueError("seal_no不能为空")
+    existing = conn.execute(
+        "SELECT * FROM seal_no_claim WHERE seal_no=?", (seal_no,)
+    ).fetchone()
+    if existing is not None:
+        raise ValueConflict(
+            f"封号 {seal_no} 已被占用（箱 {existing['box_code']}），禁止重复施封"
+        )
+    ts = now_iso()
+    conn.execute(
+        "INSERT INTO seal_no_claim(seal_no, box_code, state, actor, claimed_at, updated_at) VALUES (?,?,?,?,?,?)",
+        (seal_no, box_code, "占用", actor, ts, ts),
+    )
+    return {
+        "seal_no": seal_no,
+        "box_code": box_code,
+        "state": "占用",
+        "actor": actor,
+        "claimed_at": ts,
+    }
+
+
+def release_seal_no(conn: Any, seal_no: str, actor: str) -> None:
+    """放行封号（仅在正式封未落时回滚占位）。"""
+    conn.execute("DELETE FROM seal_no_claim WHERE seal_no=?", (seal_no,))
+
+
+class ValueConflict(ValueError):
+    """封号冲突：调用方可按 ValueError 拒回并写旁路账册。"""
+
+
 def summarize() -> dict[str, Any]:
     rows = list_items(500)
     by_status: dict[str, int] = {}
@@ -87,7 +133,7 @@ def summarize() -> dict[str, Any]:
 
 
 def assert_business_note() -> str:
-    return "放行证写口归属本服务；跨表联检须显式调用邻服务，禁止单点冒充齐套。"
+    return "放行证写口归属本服务；封号锁亦归本服务，跨表联检须显式调用邻服务。"
 
 
 def cross_check_notes(box_code: str) -> dict[str, Any]:

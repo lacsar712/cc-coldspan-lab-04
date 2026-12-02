@@ -79,6 +79,21 @@ def active_holds(box_code: str) -> list[dict[str, Any]]:
     return [dict(x) for x in rows]
 
 
+def has_fake_release(box_code: str) -> bool:
+    """旧/旁路路径把在押涂成已放却不记出匣时刻，视为在押。"""
+    with connect() as conn:
+        r = conn.execute(
+            "SELECT id FROM hold_box WHERE box_code=? AND status='已放' AND released_at IS NULL LIMIT 1",
+            (box_code,),
+        ).fetchone()
+    return r is not None
+
+
+def is_held_or_fake_released(box_code: str) -> bool:
+    """封键只看释态灯：扣留中与假释都算在押。"""
+    return is_on_hold(box_code) or has_fake_release(box_code)
+
+
 def has_intact_seal(box_code: str) -> bool:
     with connect() as conn:
         r = conn.execute(
@@ -144,13 +159,48 @@ def explain_blockers(box_code: str, lane_code: str | None = None) -> list[str]:
         reasons.append("未绑有效记录仪，禁止正式放行")
     if has_open_excursion(box_code):
         reasons.append("超温未关，禁止交班贯验双绿")
-    if is_on_hold(box_code):
+    if is_held_or_fake_released(box_code):
         reasons.append("扣留中，禁止路段铅封")
     if not has_intact_seal(box_code):
         reasons.append("无完好铅封，贯验齐套不足")
     if draft_release_exists(box_code) and not formal_release_exists(box_code):
         reasons.append("仅有草案放行证，页面不得显示正式可发运")
     return reasons
+
+
+def seal_gate(box_code: str) -> dict[str, Any]:
+    """打封前置的即时快照：永不复用旧绿，每次打封都重读。"""
+    with connect() as conn:
+        return seal_gate_on(conn, box_code)
+
+
+def seal_gate_on(conn: Any, box_code: str) -> dict[str, Any]:
+    """同一事务内的在押封键，供打封写口与正式封同事务读取。"""
+    holds = conn.execute(
+        "SELECT * FROM hold_box WHERE box_code=? AND status=? ORDER BY id DESC",
+        (box_code, "扣留中"),
+    ).fetchall()
+    fake = conn.execute(
+        "SELECT id FROM hold_box WHERE box_code=? AND status='已放' AND released_at IS NULL LIMIT 1",
+        (box_code,),
+    ).fetchone()
+    hold_rows = [dict(x) for x in holds]
+    fake_flag = fake is not None
+    blocked = bool(hold_rows) or fake_flag
+    reasons: list[str] = []
+    if hold_rows:
+        reasons.append("扣留中，禁止路段铅封")
+    if fake_flag:
+        reasons.append("扣留记录被涂成已放但无出匣时刻（假释），禁止路段铅封")
+    return {
+        "box_code": box_code,
+        "blocked": blocked,
+        "on_hold": bool(hold_rows),
+        "fake_release": fake_flag,
+        "holds": hold_rows,
+        "reasons": reasons,
+    }
+
 
 
 def can_issue_formal(box_code: str) -> dict[str, Any]:
@@ -195,6 +245,8 @@ def snapshot_box(box_code: str) -> dict[str, Any]:
         "open_excursions": open_excursions(box_code),
         "on_hold": is_on_hold(box_code),
         "holds": active_holds(box_code),
+        "fake_release": has_fake_release(box_code),
+        "seal_gate": seal_gate(box_code),
         "seal_ok": has_intact_seal(box_code),
         "broken_seals": broken_seals(box_code),
         "formal_release": formal_release_exists(box_code),

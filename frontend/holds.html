@@ -10,7 +10,7 @@
   <div class="main-col">
     <header class="top-bar">
       <h1>扣留匣</h1>
-      <p class="page-desc">扣留中禁止路段铅封；出匣后方可读通</p>
+      <p class="page-desc">扣留中禁止路段铅封；出匣记时后方可读通；假释仍按在押</p>
       <p id="session-banner" class="session-banner">加载会话…</p>
     </header>
     <div id="flash-bar" class="flash-bar hidden"></div>
@@ -26,7 +26,7 @@
       <form id="action-form" class="action-form" data-write-only>
         <label>箱号<input name="box_code" type="text" required /></label>
         <label>扣留原因<input name="reason" type="text" required /></label>
-        <label>状态（扣留中/已放）<input name="status" type="text" required /></label>
+        <label>状态（新建只能扣留中；出匣请走状态改写）<input name="status" type="text" value="扣留中" required /></label>
         <button type="submit" data-write-only>提交本页写入</button>
       </form>
     </section>

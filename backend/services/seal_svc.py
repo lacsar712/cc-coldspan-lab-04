@@ -2,6 +2,8 @@
 """冷链跨段 · 路段铅封服务。"""
 from __future__ import annotations
 
+import hashlib
+import sqlite3
 from typing import Any
 
 from db import audit, connect, now_iso
@@ -11,45 +13,212 @@ def _row(r: Any) -> dict[str, Any]:
     return dict(r)
 
 
-def list_items(limit: int = 200) -> list[dict[str, Any]]:
+def _fingerprint(seal_no: str, box_code: str, route_seg: str, reason: str) -> str:
+    raw = "|".join((seal_no or "", box_code or "", route_seg or "", reason or ""))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _write_bypass(
+    conn: Any,
+    *,
+    seal_no: str,
+    box_code: str,
+    route_seg: str,
+    reason: str,
+    actor: str,
+) -> dict[str, Any]:
+    """被拒打封的影子写入中转旁路账册；调用方须在同一事务内再写审计。"""
+    ts = now_iso()
+    fp = _fingerprint(seal_no, box_code, route_seg, reason)
+    cur = conn.execute(
+        "INSERT INTO seal_bypass(seal_no, box_code, route_seg, reject_reason, fingerprint, actor, created_at) "
+        "VALUES (?,?,?,?,?,?,?)",
+        (seal_no, box_code, route_seg, reason, fp, actor, ts),
+    )
+    item_id = int(cur.lastrowid)
+    conn.execute(
+        "INSERT INTO audit_trail(entity, entity_id, action, detail, actor, created_at) VALUES (?,?,?,?,?,?)",
+        ("seal_bypass", item_id, "reject", f"拒封旁路：{reason}", actor, ts),
+    )
+    return {
+        "id": item_id,
+        "seal_no": seal_no,
+        "box_code": box_code,
+        "route_seg": route_seg,
+        "reject_reason": reason,
+        "reason": reason,
+        "fingerprint": fp,
+        "actor": actor,
+        "created_at": ts,
+    }
+
+
+def _reject(
+    *,
+    seal_no: str,
+    box_code: str,
+    route_seg: str,
+    reason: str,
+    actor: str,
+) -> None:
+    """旁路双写（账册 + 审计）同事务落库，然后拒回。"""
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _write_bypass(
+            conn,
+            seal_no=seal_no,
+            box_code=box_code,
+            route_seg=route_seg,
+            reason=reason,
+            actor=actor,
+        )
+        conn.commit()
+    raise ValueError(reason)
+
+
+def list_items(limit: int = 200, collection: str = "formal") -> list[dict[str, Any]]:
+    """封册按边分开读：formal 只读正式集合，bypass 只读中转旁路账册。"""
+    if collection == "bypass":
+        return list_bypass(limit)
+    if collection != "formal":
+        raise ValueError("封册集合只能是 formal 或 bypass")
     with connect() as conn:
         cur = conn.execute("SELECT * FROM route_seal ORDER BY id DESC LIMIT ?", (limit,))
         return [_row(x) for x in cur.fetchall()]
 
 
-def get_item(item_id: int) -> dict[str, Any] | None:
+def list_bypass(limit: int = 200) -> list[dict[str, Any]]:
+    with connect() as conn:
+        cur = conn.execute("SELECT * FROM seal_bypass ORDER BY id DESC LIMIT ?", (limit,))
+        return [_row(x) for x in cur.fetchall()]
+
+
+def list_rejections(box_code: str | None = None, limit: int = 200) -> list[dict[str, Any]]:
+    with connect() as conn:
+        if box_code:
+            cur = conn.execute(
+                "SELECT * FROM seal_bypass WHERE box_code=? ORDER BY id DESC LIMIT ?",
+                (box_code, limit),
+            )
+        else:
+            cur = conn.execute("SELECT * FROM seal_bypass ORDER BY id DESC LIMIT ?", (limit,))
+        return [_row(x) for x in cur.fetchall()]
+
+
+def get_rejection(item_id: int) -> dict[str, Any] | None:
+    with connect() as conn:
+        r = conn.execute("SELECT * FROM seal_bypass WHERE id=?", (item_id,)).fetchone()
+        if not r:
+            return None
+        row = _row(r)
+    row["reason"] = row.get("reject_reason")
+    row["collection"] = "bypass"
+    return row
+
+
+def get_item(item_id: int, collection: str = "formal") -> dict[str, Any] | None:
+    if collection == "bypass":
+        return get_rejection(item_id)
+    if collection != "formal":
+        raise ValueError("封册集合只能是 formal 或 bypass")
     with connect() as conn:
         r = conn.execute("SELECT * FROM route_seal WHERE id=?", (item_id,)).fetchone()
-        return _row(r) if r else None
+        if not r:
+            return None
+        row = _row(r)
+    row["collection"] = "formal"
+    return row
 
 
 def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
     data = dict(payload or {})
     data.setdefault("status", '完好')
-    if data.get("seal_no") in (None, ""):
+    seal_no = str(data.get("seal_no") or "")
+    box_code = str(data.get("box_code") or "")
+    route_seg = str(data.get("route_seg") or "")
+    if seal_no == "":
         raise ValueError("seal_no不能为空")
-    if data.get("box_code") in (None, ""):
+    if box_code == "":
         raise ValueError("box_code不能为空")
-    if data.get("route_seg") in (None, ""):
+    if route_seg == "":
         raise ValueError("route_seg不能为空")
     if data.get("status") in (None, ""):
         raise ValueError("status不能为空")
+    status = str(data["status"])
+
+    # 打封前置：在押封键与正式封写口同事务读取，扣留在窗口内创建的也拦得住
+    from services import linkage, release_svc
+
     data["actor"] = actor
     data["sealed_at"] = now_iso()
     data["broken_at"] = None
     data["created_at"] = now_iso()
     data["updated_at"] = now_iso()
-    cols = ['seal_no', 'box_code', 'route_seg', 'status', 'actor', 'sealed_at', 'broken_at', 'created_at', 'updated_at']
-    values = [data.get(c) for c in cols]
-    with connect() as conn:
-        cur = conn.execute("INSERT INTO route_seal (seal_no, box_code, route_seg, status, actor, sealed_at, broken_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", values)
-        conn.commit()
-        item_id = int(cur.lastrowid)
-    audit("route_seal", item_id, "create", "路段铅封写入", actor)
+
+    try:
+        with connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            gate = linkage.seal_gate_on(conn, box_code)
+            if gate["blocked"]:
+                reason = "；".join(gate["reasons"]) or "扣留中，禁止路段铅封"
+                _write_bypass(
+                    conn,
+                    seal_no=seal_no,
+                    box_code=box_code,
+                    route_seg=route_seg,
+                    reason=reason,
+                    actor=actor,
+                )
+                conn.commit()
+                raise ValueError(reason)
+            # 封号锁与正式封同一事务：两端同抢只能成功一边
+            release_svc.claim_seal_no(conn, seal_no, box_code, actor)
+            cur = conn.execute(
+                "INSERT INTO route_seal (seal_no, box_code, route_seg, status, actor, sealed_at, broken_at, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    seal_no,
+                    box_code,
+                    route_seg,
+                    status,
+                    data["actor"],
+                    data["sealed_at"],
+                    data["broken_at"],
+                    data["created_at"],
+                    data["updated_at"],
+                ),
+            )
+            item_id = int(cur.lastrowid)
+            conn.execute(
+                "INSERT INTO audit_trail(entity, entity_id, action, detail, actor, created_at) VALUES (?,?,?,?,?,?)",
+                ("route_seal", item_id, "create", "路段铅封写入", actor, now_iso()),
+            )
+            conn.commit()
+    except release_svc.ValueConflict as e:
+        _reject(
+            seal_no=seal_no,
+            box_code=box_code,
+            route_seg=route_seg,
+            reason=str(e),
+            actor=actor,
+        )
+        raise
+    except sqlite3.IntegrityError as e:
+        reason = f"封号 {seal_no} 重复或已被占用，禁止再落一枚正式封"
+        _reject(
+            seal_no=seal_no,
+            box_code=box_code,
+            route_seg=route_seg,
+            reason=reason,
+            actor=actor,
+        )
+        raise ValueError(reason) from e
+
     item = get_item(item_id)
     if not item:
         raise ValueError("写入后读取失败")
     return item
+
 
 
 def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:

@@ -12,6 +12,11 @@ from typing import Any, Iterator
 DATA_DIR = Path(os.environ.get("COLDSPAN_DATA", "/data"))
 DB_PATH = DATA_DIR / "coldspan.sqlite3"
 
+
+def db_path() -> Path:
+    """按当前 COLDSPAN_DATA 实时解析，避免导入时把路径钉死。"""
+    return Path(os.environ.get("COLDSPAN_DATA", str(DATA_DIR))) / "coldspan.sqlite3"
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS lane_zone (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -112,6 +117,27 @@ CREATE TABLE IF NOT EXISTS handoff_survey (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS seal_bypass (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    seal_no TEXT NOT NULL,
+    box_code TEXT NOT NULL,
+    route_seg TEXT NOT NULL,
+    reject_reason TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS seal_no_claim (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    seal_no TEXT NOT NULL UNIQUE,
+    box_code TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT '占用',
+    actor TEXT NOT NULL,
+    claimed_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS audit_trail (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     entity TEXT NOT NULL,
@@ -134,14 +160,20 @@ BUSINESS_TABLES = (
     "handoff_survey",
 )
 
+# 旁路账册与封号锁是内部台账，不计入八页业务表。
+LEDGER_TABLES = (
+    "seal_bypass",
+    "seal_no_claim",
+)
+
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def ensure_db() -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(DB_PATH) as conn:
+    db_path().parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(db_path()) as conn:
         conn.executescript(SCHEMA_SQL)
         conn.commit()
 
@@ -149,7 +181,8 @@ def ensure_db() -> None:
 @contextmanager
 def connect() -> Iterator[sqlite3.Connection]:
     ensure_db()
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(db_path())
+    conn.execute("PRAGMA busy_timeout=5000")
     conn.row_factory = sqlite3.Row
     try:
         yield conn
@@ -204,10 +237,18 @@ def fetch_by_box(table: str, box_code: str, limit: int = 20) -> list[dict[str, A
     return [dict(r) for r in rows]
 
 
+def count_ledger(table: str) -> int:
+    if table not in LEDGER_TABLES:
+        raise ValueError(f"拒绝查询未知台账 {table}")
+    with connect() as conn:
+        return int(conn.execute(f"SELECT COUNT(*) AS c FROM {table}").fetchone()["c"])
+
+
 def health_snapshot() -> dict[str, Any]:
     return {
-        "db_path": str(DB_PATH),
+        "db_path": str(db_path()),
         "counts": {t: count_table(t) for t in BUSINESS_TABLES},
+        "ledgers": {t: count_ledger(t) for t in LEDGER_TABLES},
         "audit": count_table("audit_trail"),
         "generated_at": now_iso(),
     }

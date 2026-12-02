@@ -32,6 +32,11 @@ window.CS = {
     route_seg: "路段",
     sealed_at: "施封时刻",
     broken_at: "断封时刻",
+    reject_reason: "拒因",
+    fingerprint: "指纹",
+    display_status: "显示状态",
+    lamp_text: "释态灯",
+    created_at: "入账时刻",
     survey_no: "贯验单号",
     kit_light: "齐套灯",
     concluded_at: "收口时刻",
@@ -46,6 +51,7 @@ window.CS = {
     "未关": "st-bad",
     "已关": "st-ok",
     "扣留中": "st-bad",
+    "假释": "st-bad",
     "已放": "st-ok",
     "草案": "st-warn",
     "正式": "st-ok",
@@ -65,8 +71,7 @@ window.CS = {
   label(key) {
     return this.LABELS[key] || key;
   },
-  async api(method, url, body) {
-    const opt = {
+  async api(method, url, body) {    const opt = {
       method,
       headers: { "Content-Type": "application/json" },
       credentials: "same-origin",
@@ -119,10 +124,13 @@ window.CS = {
     const cls = this.STATUS_CLASS[st] || "st-neutral";
     return `<span class="badge ${cls}">${this.esc(st)}</span>`;
   },
-  renderTable(host, items, preferredKeys) {
+  renderTable(host, items, preferredKeys, collection) {
     if (!host) return;
     if (!items || !items.length) {
-      host.innerHTML = '<p class="empty">暂无数据 · seed 启动后应有样例</p>';
+      host.innerHTML =
+        collection === "bypass"
+          ? '<p class="empty">暂无拒因 · 旁路账册为空</p>'
+          : '<p class="empty">暂无数据 · seed 启动后应有样例</p>';
       return;
     }
     const keys =
@@ -131,7 +139,7 @@ window.CS = {
         : Object.keys(items[0]);
     let html = "<table><thead><tr>";
     html += keys.map((k) => `<th>${this.esc(this.label(k))}</th>`).join("");
-    html += '<th>状态改写</th></tr></thead><tbody>';
+    html += collection === "bypass" ? "<th>封详情</th></tr></thead><tbody>" : "<th>状态改写</th></tr></thead><tbody>";
     for (const row of items) {
       html += "<tr>";
       for (const k of keys) {
@@ -142,11 +150,35 @@ window.CS = {
           html += `<td>${this.esc(v)}</td>`;
         }
       }
-      html += `<td class="row-actions"><button type="button" class="btn-sm" data-status-id="${row.id}" data-write-only>改状态</button></td>`;
+      if (collection === "bypass") {
+        html += `<td class="row-actions"><button type="button" class="btn-sm" data-reject-id="${this.esc(row.id)}">看拒因</button></td>`;
+      } else {
+        html += `<td class="row-actions"><button type="button" class="btn-sm" data-status-id="${row.id}" data-write-only>改状态</button></td>`;
+      }
       html += "</tr>";
     }
     html += "</tbody></table>";
     host.innerHTML = html;
+  },
+  wireRejectButtons() {
+    const host = document.getElementById("data-table");
+    const out = document.getElementById("reject-detail");
+    if (!host || !out) return;
+    host.querySelectorAll("[data-reject-id]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.getAttribute("data-reject-id");
+        try {
+          const d = await CS.api("GET", `/api/seals/rejections/${id}`);
+          const it = d.item;
+          out.textContent =
+            `旁路账册 #${it.id} · 集合 ${it.collection}\n` +
+            `封号：${it.seal_no}\n箱号：${it.box_code}\n路段：${it.route_seg}\n` +
+            `拒因：${it.reason}\n指纹：${it.fingerprint}\n操作人：${it.actor}\n时刻：${it.created_at}`;
+        } catch (e) {
+          out.textContent = String(e.message || e);
+        }
+      });
+    });
   },
   wireStatusButtons(apiBase, reload) {
     const host = document.getElementById("data-table");
@@ -198,11 +230,24 @@ window.CS = {
       out.textContent = String(e.message || e);
     }
   },
-  bindPage({ active, apiBase, preferredKeys, formMap }) {
+  bindPage({ active, apiBase, preferredKeys, formMap, collection, rejectKeys }) {
     async function reload() {
-      const data = await CS.api("GET", apiBase);
-      CS.renderTable(document.getElementById("data-table"), data.items, preferredKeys);
-      CS.wireStatusButtons(apiBase, reload);
+      const isBypass = collection === "bypass";
+      const listUrl = isBypass
+        ? `${apiBase}?collection=bypass`
+        : apiBase;
+      const data = await CS.api("GET", listUrl);
+      CS.renderTable(
+        document.getElementById("data-table"),
+        data.items,
+        isBypass ? rejectKeys || preferredKeys : preferredKeys,
+        isBypass ? "bypass" : "formal"
+      );
+      if (isBypass) {
+        CS.wireRejectButtons();
+      } else {
+        CS.wireStatusButtons(apiBase, reload);
+      }
       const s = await CS.api("GET", apiBase + "/summary");
       const el = document.getElementById("summary-box");
       if (el) {

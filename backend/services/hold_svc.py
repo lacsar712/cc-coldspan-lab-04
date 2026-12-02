@@ -11,16 +11,57 @@ def _row(r: Any) -> dict[str, Any]:
     return dict(r)
 
 
+def release_lamp(target: int | dict[str, Any]) -> dict[str, Any]:
+    """释态灯：扣留中，或已放却没有出匣时刻（假释），一律按在押。"""
+    if isinstance(target, int):
+        item = get_item(target)
+        if not item:
+            raise ValueError("记录不存在")
+        row = item
+    else:
+        row = target
+    status = str(row.get("status") or "")
+    released_at = row.get("released_at")
+    fake = status == "已放" and released_at in (None, "")
+    held = status == "扣留中" or fake
+    return {
+        "status": status,
+        "released_at": released_at,
+        "held": held,
+        "released": status == "已放" and not fake,
+        "fake_release": fake,
+    }
+
+
+def _with_lamp(row: dict[str, Any]) -> dict[str, Any]:
+    out = dict(row)
+    lamp = release_lamp(out)
+    out["release_lamp"] = lamp
+    # 页面显示只认释态灯：假释不得显示成已释
+    out["display_status"] = "扣留中" if lamp["held"] else out.get("status")
+    out["lamp_text"] = (
+        "在押·假释" if lamp["fake_release"] else ("在押" if lamp["held"] else "已释")
+    )
+    return out
+
+
 def list_items(limit: int = 200) -> list[dict[str, Any]]:
     with connect() as conn:
         cur = conn.execute("SELECT * FROM hold_box ORDER BY id DESC LIMIT ?", (limit,))
-        return [_row(x) for x in cur.fetchall()]
+        return [_with_lamp(x) for x in cur.fetchall()]
 
 
 def get_item(item_id: int) -> dict[str, Any] | None:
     with connect() as conn:
         r = conn.execute("SELECT * FROM hold_box WHERE id=?", (item_id,)).fetchone()
-        return _row(r) if r else None
+        return _with_lamp(r) if r else None
+
+
+def release_lamp_for(item_id: int) -> dict[str, Any]:
+    item = get_item(item_id)
+    if not item:
+        raise ValueError("记录不存在")
+    return item["release_lamp"]
 
 
 def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
@@ -32,6 +73,8 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
         raise ValueError("reason不能为空")
     if data.get("status") in (None, ""):
         raise ValueError("status不能为空")
+    if data.get("status") != "扣留中":
+        raise ValueError("新建扣留记录只能为「扣留中」；已放须走出匣流程")
     data["actor"] = actor
     data["placed_at"] = now_iso()
     data["released_at"] = None
@@ -58,10 +101,20 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
     old = get_item(item_id)
     if not old:
         raise ValueError("记录不存在")
+    old_status = str(old.get("status") or "")
+    if status == "已放":
+        if old_status != "扣留中":
+            raise ValueError("只有扣留中才可转已放")
+        released_at = now_iso()
+    else:
+        released_at = None
     with connect() as conn:
-        conn.execute("UPDATE hold_box SET status=?, updated_at=? WHERE id=?", (status, now_iso(), item_id))
+        conn.execute(
+            "UPDATE hold_box SET status=?, released_at=?, updated_at=? WHERE id=?",
+            (status, released_at, now_iso(), item_id),
+        )
         conn.commit()
-    audit("hold_box", item_id, "status", transition_note("hold_box", str(old.get("status")), status), actor)
+    audit("hold_box", item_id, "status", transition_note("hold_box", old_status, status), actor)
     item = get_item(item_id)
     if not item:
         raise ValueError("记录不存在")
@@ -80,7 +133,8 @@ def summarize() -> dict[str, Any]:
     rows = list_items(500)
     by_status: dict[str, int] = {}
     for r in rows:
-        st = str(r.get("status") or "未知")
+        # 计数只认释态灯：假释按在押统计，不得涂成已放
+        st = str(r.get("display_status") or "未知")
         by_status[st] = by_status.get(st, 0) + 1
     return {"title": "扣留匣", "total": len(rows), "by_status": by_status}
 
@@ -110,7 +164,7 @@ def cross_check_notes(box_code: str) -> dict[str, Any]:
 def list_open_risks() -> list[str]:
     risks: list[str] = []
     for row in list_items(300):
-        st = str(row.get("status") or "")
+        st = str(row.get("display_status") or "")
         if st in ("停用", "未关", "扣留中", "断封", "影收", "草案", "未齐", "待贯验"):
             risks.append(f"{row.get('id')}:{st}")
     return risks[:50]
@@ -181,3 +235,7 @@ def checklist_item_11() -> str:
     """值班检查项 11：扣留匣台账与邻表对照。"""
     s = summarize()
     return f"扣留匣检查11: total={s['total']} status={s['by_status']}"
+
+
+def assert_release_lamp_note() -> str:
+    return "释态灯归属本服务：未记出匣时刻的「已放」按假释处理，封侧须按在押拒封。"

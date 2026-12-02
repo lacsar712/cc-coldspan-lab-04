@@ -10,16 +10,22 @@
   <div class="main-col">
     <header class="top-bar">
       <h1>路段铅封</h1>
-      <p class="page-desc">完好铅封参与贯验齐套；断封须另册</p>
+      <p class="page-desc">完好铅封参与贯验齐套；断封须另册；扣留中禁止施封</p>
       <p id="session-banner" class="session-banner">加载会话…</p>
     </header>
     <div id="flash-bar" class="flash-bar hidden"></div>
     <section class="panel">
       <div class="panel-head">
         <h2>当前数据</h2>
+        <div class="blade-switch">
+          <button type="button" id="btn-col-formal" class="blade-btn active">正式集合</button>
+          <button type="button" id="btn-col-bypass" class="blade-btn">中转旁路账册</button>
+        </div>
         <button type="button" id="btn-refresh">刷新</button>
       </div>
+      <p id="collection-hint" class="chain-note">当前读：正式集合（route_seal）</p>
       <div id="data-table" class="table-host"></div>
+      <pre id="reject-detail" class="summary-box"></pre>
     </section>
     <section class="panel">
       <h2>业务写入</h2>
@@ -39,7 +45,8 @@
     <section class="panel panel-cross">
       <h2>跨表联检读口</h2>
       <div class="cross-row">
-        <label>箱号<input id="cross-box" placeholder="例如 BOX-霜桥3" /></label>
+        <label>箱号<input id="cross-box" placeholder="例如 锦苗柜08" /></label>
+        <button type="button" id="btn-gate">读在押封键</button>
         <button type="button" id="btn-cross">联检</button>
       </div>
       <pre id="cross-box-out" class="summary-box"></pre>
